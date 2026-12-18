@@ -612,6 +612,28 @@ def diag():
     check_secret()
     # 1. 磁盘
     du = shutil.disk_usage("/")
+    # 1b. 挂载点与关键目录（确认 /tmp 卷与根分区的边界）
+    mounts = []
+    try:
+        with open("/proc/mounts") as fp:
+            for line in fp.read().splitlines():
+                fields = line.split()
+                if len(fields) >= 3 and (
+                        fields[1].startswith(("/tmp", "/opt", "/")) ):
+                    mounts.append({"dev": fields[0], "mount": fields[1],
+                                   "fs": fields[2]})
+    except Exception:
+        pass
+    cwd = os.getcwd()
+    dirs = {}
+    for label, path in (("root", "/"), ("tmp", "/tmp"),
+                        ("cwd", cwd), ("src", "/opt/render/project/src")):
+        try:
+            u = shutil.disk_usage(path)
+            dirs[label] = {"path": path, "free_gb": round(u.free / 1e9, 2),
+                           "writable": os.access(path, os.W_OK)}
+        except Exception as exc:
+            dirs[label] = {"path": path, "error": str(exc)}
     # 2. 内存（容器，字节）
     mem_bytes = cgroup_memory_bytes()
     # 3. 服务端到 Dropbox 测速：默认拉取前 64MB 计时；speed=0 可关闭（避免预取期叠加）
@@ -642,6 +664,9 @@ def diag():
     return {
         "disk_total_gb": round(du.total / 1e9, 2),
         "disk_free_gb": round(du.free / 1e9, 2),
+        "mounts": mounts,
+        "dirs": dirs,
+        "cwd": cwd,
         "mem_current_mb": round(mem_bytes / 1e6, 1) if mem_bytes else None,
         "upstream_status": status,
         "fetched_mb": round(got / 1e6, 1),
