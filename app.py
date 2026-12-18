@@ -24,6 +24,7 @@ import re
 import html
 import json
 import time
+import ctypes
 import shutil
 import hashlib
 import logging
@@ -60,6 +61,44 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+
+
+# ---------------------------------------------------------------------------
+# 内存监控与 page cache 主动回收（适配 512MB 免费实例，防止写大文件 OOM）
+# ---------------------------------------------------------------------------
+def cgroup_memory_bytes():
+    """读取容器当前内存占用（字节），兼容 cgroup v2 / v1。"""
+    candidates = [
+        "/sys/fs/cgroup/memory.current",                      # cgroup v2
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",       # cgroup v1
+    ]
+    for path in candidates:
+        try:
+            with open(path) as fp:
+                return int(fp.read().strip())
+        except Exception:
+            continue
+    return None
+
+
+# 加载 libc，用于 posix_fadvise 主动释放 page cache
+try:
+    _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+except Exception:  # noqa: BLE001  # 非 Linux 环境
+    _LIBC = None
+
+# POSIX_FADV_DONTNEED：告知内核该文件区间近期不再需要，可回收其 page cache
+_POSIX_FADV_DONTNEED = 4
+
+
+def fadvise_dontneed(fd, offset, length):
+    """对指定文件区间调用 posix_fadvise(DONTNEED)，成功返回 True。"""
+    if _LIBC is None or length <= 0:
+        return False
+    rc = _LIBC.posix_fadvise(
+        ctypes.c_int(fd), ctypes.c_longlong(offset),
+        ctypes.c_longlong(length), ctypes.c_int(_POSIX_FADV_DONTNEED))
+    return rc == 0
 
 
 def configured_links():
@@ -215,7 +254,7 @@ def read_progress(share_url):
 
 
 def _prefetch_worker(share_url):
-    """后台线程：流式把整包写入临时文件，完成后原子改名。"""
+    """后台线程：内存安全地把整包写入临时文件，完成后原子改名。"""
     key = cache_key(share_url)
     final, part = cache_paths(share_url)
     try:
@@ -229,22 +268,46 @@ def _prefetch_worker(share_url):
             raise RuntimeError(f"上游 HTTP {upstream.status_code}")
         total = int(upstream.headers.get("Content-Length", 0) or 0)
         written = 0
+        region_start = 0                          # 待回收区间的起始偏移
+        region_bytes = 0                          # 当前区间已写字节
+        region_limit = 8 * 1024 * 1024            # 每 8MB 回收一次
         # Dropbox 整包不支持 Range，每次预取都从头完整下载
         with open(part, "wb") as fp:
-            for chunk in upstream.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    fp.write(chunk)
-                    written += len(chunk)
+            fd = fp.fileno()
+            for chunk in upstream.iter_content(chunk_size=256 * 1024):
+                if not chunk:
+                    continue
+                fp.write(chunk)
+                written += len(chunk)
+                region_bytes += len(chunk)
+                # 写满一个区间：先回写脏页，再主动释放该区间 page cache
+                if region_bytes >= region_limit:
+                    fp.flush()
+                    os.fsync(fd)
+                    fadvise_dontneed(fd, region_start, region_bytes)
+                    region_start += region_bytes
+                    region_bytes = 0
+                    with _PREFETCH_LOCK:
+                        _PREFETCH_STATE[key].update({
+                            "written": written,
+                            "mem_bytes": cgroup_memory_bytes()})
+            # 处理最后不足一个区间的残余部分
+            if region_bytes > 0:
+                fp.flush()
+                os.fsync(fd)
+                fadvise_dontneed(fd, region_start, region_bytes)
         upstream.close()
         os.replace(part, final)
         log.info("后台预取完成: %s (%s 字节)", final, written)
         with _PREFETCH_LOCK:
             _PREFETCH_STATE[key] = {"downloading": False, "error": None,
-                                    "total": total, "written": written}
+                                    "total": total, "written": written,
+                                    "mem_bytes": cgroup_memory_bytes()}
     except Exception as exc:  # noqa: BLE001
         log.exception("后台预取失败")
         with _PREFETCH_LOCK:
-            _PREFETCH_STATE[key] = {"downloading": False, "error": str(exc)}
+            _PREFETCH_STATE[key] = {"downloading": False, "error": str(exc),
+                                    "mem_bytes": cgroup_memory_bytes()}
 
 
 def start_prefetch(share_url):
@@ -522,6 +585,7 @@ def progress_route():
     key = cache_key(cur_url)
     p["state"] = _PREFETCH_STATE.get(key, {})
     p["filename"] = zip_name(cur_url)
+    p["cgroup_mem_bytes"] = cgroup_memory_bytes()
     return p
 
 
@@ -548,38 +612,37 @@ def diag():
     check_secret()
     # 1. 磁盘
     du = shutil.disk_usage("/")
-    # 2. 内存（容器）
-    mem_kb = None
-    try:
-        with open("/sys/fs/cgroup/memory.current") as f:
-            mem_kb = int(f.read().strip())
-    except Exception:
-        mem_kb = None
-    # 3. 服务端到 Dropbox 测速：拉取整包流前 64MB 计时
+    # 2. 内存（容器，字节）
+    mem_bytes = cgroup_memory_bytes()
+    # 3. 服务端到 Dropbox 测速：默认拉取前 64MB 计时；speed=0 可关闭（避免预取期叠加）
     cur_url = request.args.get("link", DEFAULT_SHARE_URLS[0])
+    do_speed = request.args.get("speed", "1") != "0"
     target = re.sub(r"([?&])dl=\d+", r"\1dl=1", cur_url)
     cap = 64 * 1024 * 1024
     got = 0
-    t0 = time.time()
+    dt = 0.001
+    status = None
     upstream = None
-    try:
-        upstream = SESSION.get(target, stream=True, allow_redirects=True,
-                               headers={"User-Agent": UA}, timeout=60)
-        status = upstream.status_code
-        for chunk in upstream.iter_content(chunk_size=1024 * 1024):
-            got += len(chunk)
-            if got >= cap:
-                break
-    except Exception as exc:  # noqa: BLE001
-        return {"error": f"测速异常: {exc}", "got_bytes": got}
-    finally:
-        if upstream is not None:
-            upstream.close()
-    dt = max(time.time() - t0, 0.001)
+    if do_speed:
+        t0 = time.time()
+        try:
+            upstream = SESSION.get(target, stream=True, allow_redirects=True,
+                                   headers={"User-Agent": UA}, timeout=60)
+            status = upstream.status_code
+            for chunk in upstream.iter_content(chunk_size=1024 * 1024):
+                got += len(chunk)
+                if got >= cap:
+                    break
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"测速异常: {exc}", "got_bytes": got}
+        finally:
+            if upstream is not None:
+                upstream.close()
+        dt = max(time.time() - t0, 0.001)
     return {
         "disk_total_gb": round(du.total / 1e9, 2),
         "disk_free_gb": round(du.free / 1e9, 2),
-        "mem_current_mb": round(mem_kb / 1e6, 1) if mem_kb else None,
+        "mem_current_mb": round(mem_bytes / 1e6, 1) if mem_bytes else None,
         "upstream_status": status,
         "fetched_mb": round(got / 1e6, 1),
         "seconds": round(dt, 2),
