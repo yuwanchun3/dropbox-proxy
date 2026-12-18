@@ -679,6 +679,80 @@ def diag():
     }
 
 
+@app.route("/rangecheck")
+def rangecheck():
+    """诊断：验证某个单文件 dl=1 直链是否支持 Range（断点续传）。"""
+    check_secret()
+    src = request.args.get("url", "")
+    if not src:
+        abort(400, "缺少 url 参数")
+    target = dl1_url(src)
+    try:
+        # 带 Range 只取前 1KB，避免下载大文件；allow_redirects 跟随到临时直链
+        up = SESSION.get(target, stream=True, allow_redirects=True,
+                         headers={"User-Agent": UA,
+                                  "Range": "bytes=0-1023"}, timeout=60)
+        info = {
+            "final_url": up.url,
+            "status_code": up.status_code,
+            "accept_ranges": up.headers.get("Accept-Ranges"),
+            "content_range": up.headers.get("Content-Range"),
+            "content_length": up.headers.get("Content-Length"),
+            "content_type": up.headers.get("Content-Type"),
+            "etag": up.headers.get("ETag"),
+        }
+        up.close()
+        return info
+    except requests.RequestException as exc:
+        abort(502, f"连接 Dropbox 失败：{exc}")
+
+
+@app.route("/fetch")
+def fetch():
+    """通用单文件流式转发：接受任意单文件分享链接，透传 Range，支持断点续传。"""
+    check_secret()
+    src = request.args.get("url", "")
+    if not src:
+        abort(400, "缺少 url 参数")
+    target = dl1_url(src)
+    # 从链接路径末段解析文件名
+    info = parse_share_url(src)
+    fname = (urllib.parse.unquote(info["prefix"].split("/")[-1])
+             or "download")
+
+    fwd_headers = {"User-Agent": UA}
+    if request.headers.get("Range"):
+        fwd_headers["Range"] = request.headers["Range"]
+
+    try:
+        upstream = SESSION.get(target, stream=True, allow_redirects=True,
+                               headers=fwd_headers, timeout=120)
+    except requests.RequestException as exc:
+        abort(502, f"连接 Dropbox 失败：{exc}")
+
+    if upstream.status_code not in (200, 206):
+        upstream.close()
+        abort(502, f"Dropbox 返回 HTTP {upstream.status_code}")
+
+    pass_headers = [(k, v) for k, v in upstream.headers.items()
+                    if k.lower() not in HOP_BY_HOP]
+    if not any(k.lower() == "content-disposition" for k, _ in pass_headers):
+        pass_headers.append((
+            "Content-Disposition",
+            f"attachment; filename*=UTF-8''{urllib.parse.quote(fname)}"))
+
+    def generate():
+        try:
+            for chunk in upstream.iter_content(chunk_size=512 * 1024):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream.close()
+
+    return Response(generate(), status=upstream.status_code,
+                    headers=pass_headers, direct_passthrough=True)
+
+
 @app.route("/healthz")
 def healthz():
     return {"status": "ok"}
