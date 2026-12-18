@@ -22,6 +22,8 @@ Dropbox 公开分享文件夹免费中转代理
 import os
 import re
 import html
+import time
+import shutil
 import logging
 import urllib.parse
 
@@ -397,6 +399,51 @@ def zip_download():
 
     return Response(generate(), status=upstream.status_code,
                     headers=pass_headers, direct_passthrough=True)
+
+
+@app.route("/diag")
+def diag():
+    """诊断：服务端磁盘、内存，以及 Render 服务器到 Dropbox 的实际带宽。"""
+    check_secret()
+    # 1. 磁盘
+    du = shutil.disk_usage("/")
+    # 2. 内存（容器）
+    mem_kb = None
+    try:
+        with open("/sys/fs/cgroup/memory.current") as f:
+            mem_kb = int(f.read().strip())
+    except Exception:
+        mem_kb = None
+    # 3. 服务端到 Dropbox 测速：拉取整包流前 64MB 计时
+    cur_url = request.args.get("link", DEFAULT_SHARE_URLS[0])
+    target = re.sub(r"([?&])dl=\d+", r"\1dl=1", cur_url)
+    cap = 64 * 1024 * 1024
+    got = 0
+    t0 = time.time()
+    upstream = None
+    try:
+        upstream = SESSION.get(target, stream=True, allow_redirects=True,
+                               headers={"User-Agent": UA}, timeout=60)
+        status = upstream.status_code
+        for chunk in upstream.iter_content(chunk_size=1024 * 1024):
+            got += len(chunk)
+            if got >= cap:
+                break
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"测速异常: {exc}", "got_bytes": got}
+    finally:
+        if upstream is not None:
+            upstream.close()
+    dt = max(time.time() - t0, 0.001)
+    return {
+        "disk_total_gb": round(du.total / 1e9, 2),
+        "disk_free_gb": round(du.free / 1e9, 2),
+        "mem_current_mb": round(mem_kb / 1e6, 1) if mem_kb else None,
+        "upstream_status": status,
+        "fetched_mb": round(got / 1e6, 1),
+        "seconds": round(dt, 2),
+        "server_to_dropbox_mbps": round(got / dt / 1e6, 2),
+    }
 
 
 @app.route("/healthz")
