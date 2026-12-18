@@ -40,8 +40,12 @@ log = logging.getLogger("dropbox-proxy")
 
 app = Flask(__name__)
 
-# 服务端磁盘缓存目录（Render 免费实例根分区约 68GB 可用）
-CACHE_DIR = os.environ.get("CACHE_DIR", "/tmp/dbx_cache")
+# 服务端磁盘缓存目录
+# 注意：Render 免费实例的 /tmp 卷有 2GB 平台配额，因此默认改放到应用目录
+# （overlay 可写层，受底层物理空间约束，约 74GB 可用），可通过环境变量覆盖。
+CACHE_DIR = os.environ.get(
+    "CACHE_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache"))
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 # 后台预取任务的进程内状态（单 worker 部署，配合线程锁）
