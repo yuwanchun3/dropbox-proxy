@@ -22,19 +22,30 @@ Dropbox 公开分享文件夹免费中转代理
 import os
 import re
 import html
+import json
 import time
 import shutil
+import hashlib
 import logging
+import threading
 import urllib.parse
 
 import requests
-from flask import Flask, request, Response, abort
+from flask import Flask, request, Response, abort, send_file
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("dropbox-proxy")
 
 app = Flask(__name__)
+
+# 服务端磁盘缓存目录（Render 免费实例根分区约 68GB 可用）
+CACHE_DIR = os.environ.get("CACHE_DIR", "/tmp/dbx_cache")
+os.makedirs(CACHE_DIR, exist_ok=True)
+
+# 后台预取任务的进程内状态（单 worker 部署，配合线程锁）
+_PREFETCH_LOCK = threading.Lock()
+_PREFETCH_STATE = {}
 
 # ---------------------------------------------------------------------------
 # 配置区：默认分享链接（也可在 Render 环境变量 DROPBOX_SHARE_URLS 中覆盖）
@@ -155,6 +166,99 @@ def check_secret():
     secret = os.environ.get("PROXY_SECRET", "").strip()
     if secret and request.args.get("key", "") != secret:
         abort(403, description="缺少访问密钥，请在 URL 后附加 ?key=xxx")
+
+
+# ---------------------------------------------------------------------------
+# 服务端磁盘缓存：先把整包下载到实例磁盘，再以支持 Range 的方式对外提供
+# ---------------------------------------------------------------------------
+def cache_key(share_url):
+    """根据分享链接生成稳定的短哈希。"""
+    return hashlib.sha1(share_url.encode("utf-8")).hexdigest()[:10]
+
+
+def zip_name(share_url):
+    """从分享链接解析整包 ZIP 的文件名。"""
+    info = parse_share_url(share_url)
+    base = info["prefix"].strip("/").split("/")[-1] or "dataset"
+    base = urllib.parse.unquote(base)
+    return f"{base}_{cache_key(share_url)}.zip"
+
+
+def cache_paths(share_url):
+    """返回 (最终文件路径, 下载中临时文件路径)。"""
+    name = zip_name(share_url)
+    final = os.path.join(CACHE_DIR, name)
+    part = os.path.join(CACHE_DIR, name + ".part")
+    return final, part
+
+
+def dl1_url(share_url):
+    """把分享链接转换为整包 dl=1 直链。"""
+    target = re.sub(r"([?&])dl=\d+", r"\1dl=1", share_url)
+    if "dl=" not in target:
+        target += ("&" if "?" in target else "?") + "dl=1"
+    return target
+
+
+def read_progress(share_url):
+    """基于磁盘文件读取当前进度（不依赖内存状态，稳健）。"""
+    final, part = cache_paths(share_url)
+    if os.path.exists(final):
+        size = os.path.getsize(final)
+        return {"done": True, "downloading": False, "cached_bytes": size,
+                "final_path": final, "part_path": None}
+    cur = os.path.getsize(part) if os.path.exists(part) else 0
+    downloading = _PREFETCH_STATE.get(cache_key(share_url), {}).get(
+        "downloading", False)
+    return {"done": False, "downloading": downloading,
+            "cached_bytes": cur, "final_path": None, "part_path": part}
+
+
+def _prefetch_worker(share_url):
+    """后台线程：流式把整包写入临时文件，完成后原子改名。"""
+    key = cache_key(share_url)
+    final, part = cache_paths(share_url)
+    try:
+        with _PREFETCH_LOCK:
+            _PREFETCH_STATE[key] = {"downloading": True, "error": None}
+        target = dl1_url(share_url)
+        log.info("后台预取开始: %s", target)
+        upstream = SESSION.get(target, stream=True, allow_redirects=True,
+                               headers={"User-Agent": UA}, timeout=120)
+        if upstream.status_code != 200:
+            raise RuntimeError(f"上游 HTTP {upstream.status_code}")
+        total = int(upstream.headers.get("Content-Length", 0) or 0)
+        written = 0
+        # Dropbox 整包不支持 Range，每次预取都从头完整下载
+        with open(part, "wb") as fp:
+            for chunk in upstream.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    fp.write(chunk)
+                    written += len(chunk)
+        upstream.close()
+        os.replace(part, final)
+        log.info("后台预取完成: %s (%s 字节)", final, written)
+        with _PREFETCH_LOCK:
+            _PREFETCH_STATE[key] = {"downloading": False, "error": None,
+                                    "total": total, "written": written}
+    except Exception as exc:  # noqa: BLE001
+        log.exception("后台预取失败")
+        with _PREFETCH_LOCK:
+            _PREFETCH_STATE[key] = {"downloading": False, "error": str(exc)}
+
+
+def start_prefetch(share_url):
+    """幂等启动后台预取，返回当前进度。"""
+    key = cache_key(share_url)
+    with _PREFETCH_LOCK:
+        state = _PREFETCH_STATE.get(key, {})
+        running = state.get("downloading", False)
+        final, _ = cache_paths(share_url)
+        if not os.path.exists(final) and not running:
+            t = threading.Thread(target=_prefetch_worker,
+                                 args=(share_url,), daemon=True)
+            t.start()
+    return read_progress(share_url)
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +503,43 @@ def zip_download():
 
     return Response(generate(), status=upstream.status_code,
                     headers=pass_headers, direct_passthrough=True)
+
+
+@app.route("/prefetch")
+def prefetch_route():
+    """启动（或查询）服务端磁盘预取。"""
+    check_secret()
+    cur_url = request.args.get("link", DEFAULT_SHARE_URLS[0])
+    return start_prefetch(cur_url)
+
+
+@app.route("/progress")
+def progress_route():
+    """查询缓存进度（基于磁盘，可反复轮询）。"""
+    check_secret()
+    cur_url = request.args.get("link", DEFAULT_SHARE_URLS[0])
+    p = read_progress(cur_url)
+    key = cache_key(cur_url)
+    p["state"] = _PREFETCH_STATE.get(key, {})
+    p["filename"] = zip_name(cur_url)
+    return p
+
+
+@app.route("/file")
+def file_route():
+    """从实例磁盘发送完整 ZIP，原生支持 Range（断点续传 / 多线程）。"""
+    check_secret()
+    cur_url = request.args.get("link", DEFAULT_SHARE_URLS[0])
+    final, _ = cache_paths(cur_url)
+    if not os.path.exists(final):
+        return Response(
+            response=json.dumps({"error": "文件尚未缓存完成",
+                                 "progress": read_progress(cur_url)},
+                                ensure_ascii=False),
+            status=503, mimetype="application/json")
+    return send_file(
+        final, as_attachment=True, download_name=zip_name(cur_url),
+        conditional=True)
 
 
 @app.route("/diag")

@@ -5,7 +5,7 @@ services:
     runtime: python
     plan: free                 # 免费实例，无需信用卡
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn -w 2 -b 0.0.0.0:$PORT --timeout 600 app:app
+    startCommand: gunicorn -w 1 --threads 4 -b 0.0.0.0:$PORT --timeout 1200 app:app
     healthCheckPath: /healthz
     autoDeploy: true
     envVars:
