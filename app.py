@@ -1,0 +1,409 @@
+# -*- coding: utf-8 -*-
+"""
+Dropbox 公开分享文件夹免费中转代理
+----------------------------------
+部署在 Render 免费实例上，由海外服务器访问 Dropbox，
+国内浏览器直接访问本服务即可浏览 / 下载分享文件夹中的文件。
+
+特性：
+  1. 无需 Dropbox 账号、无需 access token（仅解析公开分享链接）；
+  2. 网页浏览文件夹（支持子目录、分页）；
+  3. 流式转发下载，不把整文件载入内存（适配 512MB 免费实例）；
+  4. 透传 Range 请求，支持断点续传 / 多线程下载；
+  5. 支持配置多个分享链接，页面顶部切换；
+  6. 支持整包 ZIP 下载。
+
+环境变量：
+  DROPBOX_SHARE_URLS  多个分享链接用英文逗号或空格分隔；
+                      不配置时使用 DEFAULT_SHARE_URLS。
+  PROXY_SECRET        可选，设置后网页访问需附带 ?key=xxx，防止他人滥用。
+"""
+
+import os
+import re
+import html
+import logging
+import urllib.parse
+
+import requests
+from flask import Flask, request, Response, abort
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("dropbox-proxy")
+
+app = Flask(__name__)
+
+# ---------------------------------------------------------------------------
+# 配置区：默认分享链接（也可在 Render 环境变量 DROPBOX_SHARE_URLS 中覆盖）
+# ---------------------------------------------------------------------------
+DEFAULT_SHARE_URLS = [
+    "https://www.dropbox.com/scl/fo/7l4jytyqpvdf5w9x3t8zi/ANhF2OpmfUf2yrRLLfhArjg/EventAid-B?rlkey=aq4t4jg5xerfrhfkut6tddh5w&e=1&st=0wd2qn3w&dl=0",
+    "https://www.dropbox.com/scl/fo/7l4jytyqpvdf5w9x3t8zi/AJS8Vp5w5CfCxwvpdl20Qv0?rlkey=aq4t4jg5xerfrhfkut6tddh5w&e=1&dl=0",
+]
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+
+
+def configured_links():
+    """返回 [(序号, 分享链接, 展示名), ...]。"""
+    raw = os.environ.get("DROPBOX_SHARE_URLS", "").strip()
+    if raw:
+        urls = [u.strip() for u in re.split(r"[,\s]+", raw) if u.strip()]
+    else:
+        urls = DEFAULT_SHARE_URLS
+    result = []
+    for i, u in enumerate(urls):
+        info = parse_share_url(u)
+        name = info["prefix"].strip("/").split("/")[-1] or f"Link {i + 1}"
+        result.append((i, u, urllib.parse.unquote(name)))
+    return result
+
+
+def parse_share_url(url):
+    """解析 Dropbox 文件夹分享链接的各组成部分。"""
+    pr = urllib.parse.urlparse(url)
+    qs = urllib.parse.parse_qs(pr.query)
+    parts = [p for p in pr.path.split("/") if p]
+    # /scl/fo/<folder_id>/<hash>[/<prefix path...>]
+    folder_id = parts[2] if len(parts) > 2 else ""
+    folder_hash = parts[3] if len(parts) > 3 else ""
+    prefix = "/".join(parts[4:]) if len(parts) > 4 else ""
+    return {
+        "scheme": pr.scheme,
+        "netloc": pr.netloc,
+        "folder_id": folder_id,
+        "hash": folder_hash,
+        "prefix": prefix,
+        "rlkey": qs.get("rlkey", [""])[0],
+    }
+
+
+def build_file_url(share_url, sub_path):
+    """构造文件夹内某个文件 / 子目录的分享 URL。"""
+    info = parse_share_url(share_url)
+    base_parts = [p for p in [info["prefix"], sub_path] if p]
+    path_tail = "/".join(base_parts)
+    encoded = urllib.parse.quote(path_tail)
+    return (f"https://www.dropbox.com/scl/fo/{info['folder_id']}/"
+            f"{info['hash']}/{encoded}?rlkey={info['rlkey']}")
+
+
+# ---------------------------------------------------------------------------
+# Dropbox 内部公开接口：列出分享文件夹条目（无需登录）
+# ---------------------------------------------------------------------------
+def list_entries(share_url, sub_path=""):
+    """返回 entries: [{'is_folder','name','path','bytes'}, ...]。"""
+    info = parse_share_url(share_url)
+    full_sub = "/".join([p for p in [info["prefix"], sub_path] if p])
+    endpoint = "https://www.dropbox.com/list_shared_link_folder_entries"
+
+    entries = []
+    cursor = None
+    while True:
+        data = {
+            "link": share_url,
+            "rlkey": info["rlkey"],
+            "sub_path": full_sub,
+            "link_type": "web",
+            "screenshot_id": "",
+            "container_path": "",
+        }
+        if cursor:
+            data["cursor"] = cursor
+        resp = SESSION.post(endpoint, data=data, timeout=45)
+        if resp.status_code != 200:
+            log.error("list_entries HTTP %s: %s",
+                      resp.status_code, resp.text[:500])
+            raise RuntimeError(
+                f"Dropbox 列表接口返回 HTTP {resp.status_code}")
+        payload = resp.json()
+        bucket = payload.get("entries", payload)
+        for item in bucket.get("entries", []):
+            tag = item.get(".tag", "")
+            is_folder = tag == "folder" or item.get("is_folder", False)
+            item_path = (item.get("path_lower") or item.get("path")
+                         or item.get("relative_path") or "")
+            rel = item_path.lstrip("/")
+            if info["prefix"] and rel.startswith(info["prefix"].lower()):
+                rel = rel[len(info["prefix"]):].lstrip("/")
+            entries.append({
+                "is_folder": is_folder,
+                "name": item.get("name", ""),
+                "path": rel,
+                "bytes": int(item.get("bytes", 0) or 0),
+            })
+        if bucket.get("has_more"):
+            cursor = bucket.get("cursor")
+        else:
+            break
+
+    entries.sort(key=lambda e: (not e["is_folder"], e["name"].lower()))
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# 鉴权（可选）
+# ---------------------------------------------------------------------------
+def check_secret():
+    secret = os.environ.get("PROXY_SECRET", "").strip()
+    if secret and request.args.get("key", "") != secret:
+        abort(403, description="缺少访问密钥，请在 URL 后附加 ?key=xxx")
+
+
+# ---------------------------------------------------------------------------
+# 网页路由
+# ---------------------------------------------------------------------------
+PAGE_TPL = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dropbox 中转 · {title}</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+         margin: 0; background: #f5f7fa; color: #1f2937; }}
+  header {{ background: #1d4ed8; color: #fff; padding: 14px 22px; }}
+  header select {{ padding: 6px 10px; border-radius: 6px; border: none;
+                   font-size: 14px; max-width: 60%; }}
+  main {{ max-width: 960px; margin: 24px auto; background: #fff;
+          border-radius: 10px; box-shadow: 0 1px 4px rgba(0,0,0,.08);
+          overflow: hidden; }}
+  .crumbs {{ padding: 14px 20px; border-bottom: 1px solid #e5e7eb;
+             font-size: 14px; word-break: break-all; }}
+  .crumbs a {{ color: #1d4ed8; text-decoration: none; }}
+  table {{ width: 100%; border-collapse: collapse; }}
+  th, td {{ text-align: left; padding: 11px 20px; font-size: 14px;
+            border-bottom: 1px solid #f0f1f3; }}
+  th {{ background: #f9fafb; color: #6b7280; font-weight: 600; }}
+  td.size {{ text-align: right; color: #6b7280; white-space: nowrap; }}
+  a.item {{ color: #111827; text-decoration: none; }}
+  a.item:hover {{ color: #1d4ed8; }}
+  .tip {{ padding: 12px 20px; font-size: 13px; color: #6b7280;
+          background: #f0f7ff; border-bottom: 1px solid #e5e7eb; }}
+  .zipbtn {{ display: inline-block; padding: 8px 16px; background: #1d4ed8;
+             color: #fff !important; border-radius: 6px; text-decoration: none;
+             font-size: 13px; }}
+  .zipbtn:hover {{ background: #1e40af; }}
+  .empty {{ padding: 40px; text-align: center; color: #9ca3af; }}
+</style>
+</head>
+<body>
+<header>
+  <form method="get" action="/" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <strong>Dropbox 免费中转</strong>
+    <input type="hidden" name="key" value="{key}">
+    <select name="link" onchange="this.form.submit()">
+      {options}
+    </select>
+  </form>
+</header>
+<main>
+  <div class="tip">点击文件夹进入下级目录；点击文件直接下载（支持断点续传，可复制下载链接到迅雷 / IDM 等工具）。
+    <br><br>
+    <a class="zipbtn" href="{zip_href}">⬇ 整包下载整个文件夹（ZIP）</a>
+  </div>
+  <div class="crumbs">{crumbs}</div>
+  <table>
+    <thead><tr><th>名称</th><th style="text-align:right">大小</th></tr></thead>
+    <tbody>{rows}</tbody>
+  </table>
+  {empty}
+</main>
+</body>
+</html>"""
+
+
+def human_size(n):
+    if n <= 0:
+        return "—"
+    size = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024
+
+
+@app.route("/")
+def index():
+    check_secret()
+    links = configured_links()
+    if not links:
+        abort(500, "未配置任何分享链接")
+
+    cur_url = request.args.get("link", links[0][1])
+    if cur_url not in [u for _, u, _ in links]:
+        cur_url = links[0][1]
+    sub = request.args.get("path", "").strip("/")
+    key = request.args.get("key", "")
+
+    try:
+        entries = list_entries(cur_url, sub)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("列出目录失败")
+        abort(502, f"无法读取 Dropbox 目录：{exc}")
+
+    options = []
+    for idx, url, name in links:
+        sel = "selected" if url == cur_url else ""
+        options.append(
+            f'<option value="{html.escape(url)}" {sel}>'
+            f'{html.escape(name)}</option>')
+
+    crumbs = [f'<a href="/?link={urllib.parse.quote(cur_url)}&key={urllib.parse.quote(key)}">根目录</a>']
+    acc = []
+    for seg in sub.split("/") if sub else []:
+        acc.append(seg)
+        p = "/".join(acc)
+        crumbs.append(
+            f' / <a href="/?link={urllib.parse.quote(cur_url)}'
+            f'&path={urllib.parse.quote(p)}&key={urllib.parse.quote(key)}">'
+            f'{html.escape(urllib.parse.unquote(seg))}</a>')
+
+    rows = []
+    if sub:
+        parent = "/".join(sub.split("/")[:-1])
+        rows.append(
+            f'<tr><td><a class="item" href="/?link={urllib.parse.quote(cur_url)}'
+            f'&path={urllib.parse.quote(parent)}&key={urllib.parse.quote(key)}">'
+            f'📁 ..</a></td><td class="size"></td></tr>')
+
+    for e in entries:
+        qs = f"link={urllib.parse.quote(cur_url)}&key={urllib.parse.quote(key)}"
+        if e["is_folder"]:
+            href = f"/?{qs}&path={urllib.parse.quote(e['path'])}"
+            label = f"📁 {html.escape(urllib.parse.unquote(e['name']))}"
+            size = ""
+        else:
+            href = f"/download?{qs}&path={urllib.parse.quote(e['path'])}"
+            label = f"📄 {html.escape(urllib.parse.unquote(e['name']))}"
+            size = human_size(e["bytes"])
+        rows.append(
+            f'<tr><td><a class="item" href="{href}">{label}</a></td>'
+            f'<td class="size">{size}</td></tr>')
+
+    empty = "" if rows else '<div class="empty">该文件夹为空</div>'
+    info = parse_share_url(cur_url)
+    title = urllib.parse.unquote(info["prefix"].split("/")[-1] or "根目录")
+    zip_href = (f"/zip?link={urllib.parse.quote(cur_url)}"
+                f"&key={urllib.parse.quote(key)}")
+
+    return PAGE_TPL.format(
+        title=html.escape(title), key=html.escape(key),
+        options="".join(options), crumbs="".join(crumbs),
+        rows="".join(rows), empty=empty, zip_href=html.escape(zip_href))
+
+
+# ---------------------------------------------------------------------------
+# 下载路由：流式转发，透传 Range
+# ---------------------------------------------------------------------------
+HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "content-encoding",
+}
+
+
+@app.route("/download")
+def download():
+    check_secret()
+    cur_url = request.args.get("link", "")
+    sub_path = request.args.get("path", "").strip("/")
+    if not cur_url or not sub_path:
+        abort(400, "缺少 link 或 path 参数")
+
+    target = build_file_url(cur_url, sub_path) + "&dl=1"
+    log.info("下载转发: %s", target)
+
+    fwd_headers = {"User-Agent": UA}
+    if request.headers.get("Range"):
+        fwd_headers["Range"] = request.headers["Range"]
+
+    try:
+        upstream = SESSION.get(target, stream=True, allow_redirects=True,
+                               headers=fwd_headers, timeout=120)
+    except requests.RequestException as exc:
+        log.exception("连接 Dropbox 失败")
+        abort(502, f"连接 Dropbox 失败：{exc}")
+
+    if upstream.status_code not in (200, 206):
+        log.error("上游 HTTP %s", upstream.status_code)
+        abort(502, f"Dropbox 返回 HTTP {upstream.status_code}")
+
+    pass_headers = [(k, v) for k, v in upstream.headers.items()
+                    if k.lower() not in HOP_BY_HOP]
+    if not any(k.lower() == "content-disposition" for k, _ in pass_headers):
+        fname = sub_path.split("/")[-1]
+        pass_headers.append((
+            "Content-Disposition",
+            f"attachment; filename*=UTF-8''{urllib.parse.quote(fname)}"))
+
+    def generate():
+        try:
+            for chunk in upstream.iter_content(chunk_size=512 * 1024):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream.close()
+
+    return Response(generate(), status=upstream.status_code,
+                    headers=pass_headers, direct_passthrough=True)
+
+
+# ---------------------------------------------------------------------------
+# 整包 ZIP 下载：把 dl=0 改为 dl=1，流式转发整个文件夹 ZIP
+# ---------------------------------------------------------------------------
+@app.route("/zip")
+def zip_download():
+    check_secret()
+    cur_url = request.args.get("link", "")
+    if not cur_url:
+        abort(400, "缺少 link 参数")
+
+    target = re.sub(r"([?&])dl=\d+", r"\1dl=1", cur_url)
+    if "dl=" not in target:
+        target += ("&" if "?" in target else "?") + "dl=1"
+    log.info("整包 ZIP 转发: %s", target)
+
+    fwd_headers = {"User-Agent": UA}
+    if request.headers.get("Range"):
+        fwd_headers["Range"] = request.headers["Range"]
+
+    try:
+        upstream = SESSION.get(target, stream=True, allow_redirects=True,
+                               headers=fwd_headers, timeout=120)
+    except requests.RequestException as exc:
+        log.exception("连接 Dropbox 失败")
+        abort(502, f"连接 Dropbox 失败：{exc}")
+
+    if upstream.status_code not in (200, 206):
+        log.error("整包上游 HTTP %s", upstream.status_code)
+        abort(502, f"Dropbox 返回 HTTP {upstream.status_code}")
+
+    pass_headers = [(k, v) for k, v in upstream.headers.items()
+                    if k.lower() not in HOP_BY_HOP]
+
+    def generate():
+        try:
+            for chunk in upstream.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream.close()
+
+    return Response(generate(), status=upstream.status_code,
+                    headers=pass_headers, direct_passthrough=True)
+
+
+@app.route("/healthz")
+def healthz():
+    return {"status": "ok"}
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port)

@@ -1,0 +1,17 @@
+# Render 蓝图（Blueprint）：在 Render 控制台选择本文件即可自动创建服务
+services:
+  - type: web
+    name: dropbox-proxy
+    runtime: python
+    plan: free                 # 免费实例，无需信用卡
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn -w 2 -b 0.0.0.0:$PORT --timeout 600 app:app
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.10.11"
+      # 如需防止他人滥用，取消下面注释并在 Render 控制台设置密钥，
+      # 访问时在 URL 后附加 ?key=你的密钥
+      # - key: PROXY_SECRET
+      #   sync: false
